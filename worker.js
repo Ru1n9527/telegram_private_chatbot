@@ -2,8 +2,7 @@
 
 // --- 配置常量 ---
 const CONFIG = {
-    VERIFY_ID_LENGTH: 12,
-    VERIFY_EXPIRE_SECONDS: 300,         // 5分钟
+    VERIFY_EXPIRE_SECONDS: 180,
     VERIFIED_EXPIRE_SECONDS: 2592000,   // 30天（已弃用：Eta 定制后验证永久有效）
     MEDIA_GROUP_EXPIRE_SECONDS: 60,
     MEDIA_GROUP_DELAY_MS: 3000,         // 3秒（从2秒增加）
@@ -13,7 +12,6 @@ const CONFIG = {
     RATE_LIMIT_MESSAGE: 45,
     RATE_LIMIT_VERIFY: 3,
     RATE_LIMIT_WINDOW: 60,
-    BUTTON_COLUMNS: 2,
     MAX_TITLE_LENGTH: 128,
     MAX_NAME_LENGTH: 30,
     API_TIMEOUT_MS: 10000,
@@ -30,25 +28,6 @@ const threadHealthCache = new Map();
 const topicCreateInFlight = new Map();
 // 管理员权限缓存（实例内）
 const adminStatusCache = new Map();
-
-// --- 本地题库 (15条) ---
-const LOCAL_QUESTIONS = [
-    {"question": "冰融化后会变成什么？", "correct_answer": "水", "incorrect_answers": ["石头", "木头", "火"]},
-    {"question": "正常人有几只眼睛？", "correct_answer": "2", "incorrect_answers": ["1", "3", "4"]},
-    {"question": "以下哪个属于水果？", "correct_answer": "香蕉", "incorrect_answers": ["白菜", "猪肉", "大米"]},
-    {"question": "1 加 2 等于几？", "correct_answer": "3", "incorrect_answers": ["2", "4", "5"]},
-    {"question": "5 减 2 等于几？", "correct_answer": "3", "incorrect_answers": ["1", "2", "4"]},
-    {"question": "2 乘以 3 等于几？", "correct_answer": "6", "incorrect_answers": ["4", "5", "7"]},
-    {"question": "10 加 5 等于几？", "correct_answer": "15", "incorrect_answers": ["10", "12", "20"]},
-    {"question": "8 减 4 等于几？", "correct_answer": "4", "incorrect_answers": ["2", "3", "5"]},
-    {"question": "在天上飞的交通工具是什么？", "correct_answer": "飞机", "incorrect_answers": ["汽车", "轮船", "自行车"]},
-    {"question": "星期一的后面是星期几？", "correct_answer": "星期二", "incorrect_answers": ["星期日", "星期五", "星期三"]},
-    {"question": "鱼通常生活在哪里？", "correct_answer": "水里", "incorrect_answers": ["树上", "土里", "火里"]},
-    {"question": "我们用什么器官来听声音？", "correct_answer": "耳朵", "incorrect_answers": ["眼睛", "鼻子", "嘴巴"]},
-    {"question": "晴朗的天空通常是什么颜色的？", "correct_answer": "蓝色", "incorrect_answers": ["绿色", "红色", "紫色"]},
-    {"question": "太阳从哪个方向升起？", "correct_answer": "东方", "incorrect_answers": ["西方", "南方", "北方"]},
-    {"question": "小狗发出的叫声通常是？", "correct_answer": "汪汪", "incorrect_answers": ["喵喵", "咩咩", "呱呱"]}
-];
 
 // --- 辅助工具函数 ---
 
@@ -117,21 +96,6 @@ const Logger = {
         console.log(JSON.stringify(log));
     }
 };
-
-// 加密安全的随机数生成
-function secureRandomInt(min, max) {
-    const range = max - min;
-    const bytes = new Uint32Array(1);
-    crypto.getRandomValues(bytes);
-    return min + (bytes[0] % range);
-}
-
-function secureRandomId(length = 12) {
-    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    const bytes = new Uint8Array(length);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes).map(b => chars[b % chars.length]).join('');
-}
 
 // 安全的 JSON 获取
 async function safeGetJSON(env, key, defaultValue = null) {
@@ -281,7 +245,7 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
     });
 
     const stillVerified = await env.TOPIC_MAP.get(`verified:${userId}`);
-    if (!stillVerified) {
+    if (!isVerified(stillVerified)) {
         await sendVerificationChallenge(userId, env, pendingMsgId || null);
     }
 }
@@ -349,16 +313,6 @@ async function getAllKeys(env, prefix) {
     return allKeys;
 }
 
-// Fisher-Yates 洗牌算法
-function shuffleArray(arr) {
-    const array = [...arr];
-    for (let i = array.length - 1; i > 0; i--) {
-        const j = secureRandomInt(0, i + 1);
-        [array[i], array[j]] = [array[j], array[i]];
-    }
-    return array;
-}
-
 // 速率限制检查
 async function checkRateLimit(userId, env, action = 'message', limit = 20, window = 60) {
     const key = `ratelimit:${action}:${userId}`;
@@ -392,11 +346,12 @@ export default {
         return new Response("Error: SUPERGROUP_ID must start with -100");
     }
 
+    if (new URL(request.url).pathname.startsWith('/verify/')) return verifyRoute(request, normalizedEnv, ctx);
     if (request.method !== "POST") return new Response("OK");
 
     // 【Eta 加固】可选：校验 Telegram webhook secret，防止伪造 update 打到 Worker
     const whSecret = (env.WEBHOOK_SECRET || "").toString().trim();
-    if (whSecret && request.headers.get("x-telegram-bot-api-secret-token") !== whSecret) {
+    if (!whSecret || request.headers.get("x-telegram-bot-api-secret-token") !== whSecret) {
         return new Response("Forbidden", { status: 403 });
     }
 
@@ -422,7 +377,9 @@ export default {
     }
 
     if (update.callback_query) {
-      await handleCallbackQuery(update.callback_query, normalizedEnv, ctx);
+      if (update.callback_query.data?.startsWith('verify:')) {
+          await tgCall(normalizedEnv, 'answerCallbackQuery', {callback_query_id:update.callback_query.id, text:'验证已升级，请重新发送消息。'});
+      }
       return new Response("OK");
     }
 
@@ -491,27 +448,14 @@ async function handlePrivateMessage(msg, env, ctx) {
   const isBanned = await env.TOPIC_MAP.get(`banned:${userId}`);
   if (isBanned) return;
 
-  const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
-
-  if (!verified) {
-    // 【Eta 定制】验证只针对陌生人：
-    // 如果该用户已有话题记录（老用户，可能是旧版 30 天过期导致 verified 丢失），
-    // 直接补写永久标记并放行，不再弹验证。
-    // 例外：管理员用 /reset 显式要求重新验证时，force_verify 标记存在，仍强制验证。
-    const forceVerify = await env.TOPIC_MAP.get(`force_verify:${userId}`);
-    const existingRec = forceVerify ? null : await safeGetJSON(env, key, null);
-    if (existingRec && existingRec.thread_id) {
-      await env.TOPIC_MAP.put(`verified:${userId}`, "1");
-      Logger.info('verify_skipped_existing_user', { userId });
-    } else {
-      if (forceVerify) await env.TOPIC_MAP.delete(`force_verify:${userId}`);
-      const isStart = msg.text && msg.text.trim() === "/start";
-      const pendingMsgId = isStart ? null : msg.message_id;
-      await sendVerificationChallenge(userId, env, pendingMsgId);
-      return;
-    }
+  const kv = env.TOPIC_MAP;
+  const verified = await kv.get(`verified:${userId}`);
+  const forced = await kv.get(`force_verify:${userId}`) || await kv.get(`needs_verify:${userId}`);
+  // Lazy migration: neither legacy '1' nor an existing topic proves Turnstile completion.
+  if (forced || !isVerified(verified)) {
+    await sendVerificationChallenge(userId, env, msg.text?.trim() === '/start' ? null : msg.message_id, msg.from);
+    return;
   }
-
   await forwardToTopic(msg, userId, key, env, ctx);
 }
 
@@ -788,13 +732,16 @@ async function handleAdminReply(msg, env, ctx) {
       // 【Eta 定制】验证只针对陌生人，因此 /reset 必须打 force_verify 标记，
       // 否则用户下条消息会因已有话题记录被自动放行，导致 /reset 失效。
       await env.TOPIC_MAP.delete(`verified:${userId}`);
-      await env.TOPIC_MAP.put(`force_verify:${userId}`, "1", { expirationTtl: 600 });
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证已重置**\n该用户下次发消息需重新完成人机验证（10 分钟内有效）。", parse_mode: "Markdown" });
+      await env.TOPIC_MAP.put(`force_verify:${userId}`, "1");
+      await env.TOPIC_MAP.delete(`ts:${userId}`);
+      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证已重置**\n该用户下次发消息需重新完成人机验证。", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/trust") {
       await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
+      await env.TOPIC_MAP.delete(`force_verify:${userId}`);
+      await env.TOPIC_MAP.delete(`ts:${userId}`);
       await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🌟 **已设置永久信任**", parse_mode: "Markdown" });
       return;
@@ -818,7 +765,7 @@ async function handleAdminReply(msg, env, ctx) {
       const verifyStatus = await env.TOPIC_MAP.get(`verified:${userId}`);
       const banStatus = await env.TOPIC_MAP.get(`banned:${userId}`);
 
-      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\nLink: [点击私聊](tg://user?id=${userId})`;
+      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${isVerified(verifyStatus) ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\nLink: [点击私聊](tg://user?id=${userId})`;
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
       return;
   }
@@ -831,261 +778,106 @@ async function handleAdminReply(msg, env, ctx) {
   await tgCall(env, "copyMessage", { chat_id: userId, from_chat_id: env.SUPERGROUP_ID, message_id: msg.message_id });
 }
 
-// ---------------- 验证模块 (纯本地) ----------------
-
-async function sendVerificationChallenge(userId, env, pendingMsgId) {
-    // 【修复 #1】检查是否已有进行中的验证
-    const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
-    if (existingChallenge) {
-        // 有正在进行的验证：仅将新消息加入待发送队列，避免重复下发题目/触发验证限速
-        const chalKey = `chal:${existingChallenge}`;
-        const state = await safeGetJSON(env, chalKey, null);
-
-        // KV 可能存在不一致/过期：自愈清理后重新下发
-        if (!state || state.userId !== userId) {
-            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-        } else {
-            if (pendingMsgId) {
-                let pendingIds = [];
-                if (Array.isArray(state.pending_ids)) {
-                    pendingIds = state.pending_ids.slice();
-                } else if (state.pending) {
-                    pendingIds = [state.pending];
-                }
-
-                if (!pendingIds.includes(pendingMsgId)) {
-                    pendingIds.push(pendingMsgId);
-                    if (pendingIds.length > CONFIG.PENDING_MAX_MESSAGES) {
-                        pendingIds = pendingIds.slice(pendingIds.length - CONFIG.PENDING_MAX_MESSAGES);
-                    }
-                    state.pending_ids = pendingIds;
-                    delete state.pending;
-                    await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
-                }
-            }
-            Logger.debug('verification_duplicate_skipped', { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
-            return;
-        }
-    }
-
-    // 验证请求速率限制：仅在需要创建新挑战时检查
-    const verifyLimit = await checkRateLimit(userId, env, 'verify', CONFIG.RATE_LIMIT_VERIFY, 300);
-    if (!verifyLimit.allowed) {
-        await tgCall(env, "sendMessage", {
-            chat_id: userId,
-            text: "⚠️ 验证请求过于频繁，请5分钟后再试。"
-        });
-        return;
-    }
-
-    // 【修复 #9】使用加密安全的随机数
-    const q = LOCAL_QUESTIONS[secureRandomInt(0, LOCAL_QUESTIONS.length)];
-    const challenge = {
-        question: q.question,
-        correct: q.correct_answer,
-        options: shuffleArray([...q.incorrect_answers, q.correct_answer])
-    };
-
-    // 【修复 #9】使用加密安全的ID生成
-    const verifyId = secureRandomId(CONFIG.VERIFY_ID_LENGTH);
-
-    // 【修复 #6】使用答案索引而非文本，避免截断问题
-    const answerIndex = challenge.options.indexOf(challenge.correct);
-
-    const state = {
-        answerIndex: answerIndex,      // 存储索引
-        options: challenge.options,     // 存储完整选项列表
-        pending_ids: pendingMsgId ? [pendingMsgId] : [],
-        userId: userId                  // 添加用户ID验证
-    };
-
-    await env.TOPIC_MAP.put(`chal:${verifyId}`, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
-
-    // 【修复 #1】标记用户正在验证中
-    await env.TOPIC_MAP.put(`user_challenge:${userId}`, verifyId, { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
-
-    Logger.info('verification_sent', {
-        userId,
-        verifyId,
-        question: q.question,
-        pendingCount: state.pending_ids.length
-    });
-
-    // 【修复 #6】按钮使用索引而非文本
-    const buttons = challenge.options.map((opt, idx) => ({
-        text: opt,
-        callback_data: `verify:${verifyId}:${idx}`  // 使用索引
-    }));
-
-    const keyboard = [];
-    for (let i = 0; i < buttons.length; i += CONFIG.BUTTON_COLUMNS) {
-        keyboard.push(buttons.slice(i, i + CONFIG.BUTTON_COLUMNS));
-    }
-
-    await tgCall(env, "sendMessage", {
-        chat_id: userId,
-        text: `🛡️ **人机验证**\n\n${challenge.question}\n\n请点击下方按钮回答 (回答正确后将自动发送您刚才的消息)。`,
-        parse_mode: "Markdown",
-        reply_markup: { inline_keyboard: keyboard }
-    });
+// Turnstile links are opaque, temporary capabilities. Never include a Telegram ID in the URL.
+const isVerified = value => value === 'trusted' || value === 'turnstile:v1';
+const VERIFY_HOST = 'tgbot.ruin.ccwu.cc';
+const VERIFY_ACTION = 'tg_private';
+const nonce = () => crypto.randomUUID().replaceAll('-', '');
+function configured(env) {
+    return /^[\w-]{10,100}$/.test(env.TURNSTILE_SITE_KEY || '') && !!env.TURNSTILE_SECRET_KEY;
 }
 
-async function handleCallbackQuery(query, env, ctx) {
-    try {
-        const data = query.data;
-        if (!data.startsWith("verify:")) return;
-
-        const parts = data.split(":");
-        if (parts.length !== 3) return;
-
-        const verifyId = parts[1];
-        const selectedIndex = parseInt(parts[2]);  // 【修复 #6】用户选择的索引
-        const userId = query.from.id;
-
-        const stateStr = await env.TOPIC_MAP.get(`chal:${verifyId}`);
-        if (!stateStr) {
-            await tgCall(env, "answerCallbackQuery", {
-                callback_query_id: query.id,
-                text: "❌ 验证已过期，请重发消息",
-                show_alert: true
-            });
-            return;
+async function sendVerificationChallenge(uid, env, pending, from = {id:uid}) {
+    const kv = env.TOPIC_MAP;
+    const tell = text => tgCall(env, 'sendMessage', {chat_id:uid, text});
+    if (!configured(env)) return tell('验证服务暂不可用，请稍后重试。');
+    const key = `ts:${uid}`;
+    const active = await safeGetJSON(env, key);
+    if (active?.expires > Date.now()) {
+        if (pending && !active.ids.includes(pending)) {
+            if (active.ids.length >= CONFIG.PENDING_MAX_MESSAGES) return tell('暂存已满，请先完成验证，再重发这条消息。');
+            active.ids.push(pending);
+            await kv.put(key, JSON.stringify(active), {expirationTtl:CONFIG.VERIFY_EXPIRE_SECONDS});
         }
-
-        let state;
-        try {
-            state = JSON.parse(stateStr);
-        } catch(e) {
-             await tgCall(env, "answerCallbackQuery", {
-                 callback_query_id: query.id,
-                 text: "❌ 数据错误",
-                 show_alert: true
-             });
-             return;
-        }
-
-        // 【修复 #1】验证用户ID匹配
-        if (state.userId && state.userId !== userId) {
-            await tgCall(env, "answerCallbackQuery", {
-                callback_query_id: query.id,
-                text: "❌ 无效的验证",
-                show_alert: true
-            });
-            return;
-        }
-
-        // 【修复 #6】验证索引有效性
-        if (isNaN(selectedIndex) || selectedIndex < 0 || selectedIndex >= state.options.length) {
-            await tgCall(env, "answerCallbackQuery", {
-                callback_query_id: query.id,
-                text: "❌ 无效选项",
-                show_alert: true
-            });
-            return;
-        }
-
-        if (selectedIndex === state.answerIndex) {
-            await tgCall(env, "answerCallbackQuery", {
-                callback_query_id: query.id,
-                text: "✅ 验证通过"
-            });
-
-            Logger.info('verification_passed', {
-                userId,
-                verifyId,
-                selectedOption: state.options[selectedIndex]
-            });
-
-            // 【Eta 定制】验证只针对陌生人：验证通过后永久有效，不再 30 天过期
-            await env.TOPIC_MAP.put(`verified:${userId}`, "1");
-            await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
-
-            // 【修复 #1】清理所有相关挑战
-            await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-
-            await tgCall(env, "editMessageText", {
-                chat_id: userId,
-                message_id: query.message.message_id,
-                text: "✅ **验证成功**\n\n您现在可以自由对话了。",
-                parse_mode: "Markdown"
-            });
-
-            const hasPending = (Array.isArray(state.pending_ids) && state.pending_ids.length > 0) || !!state.pending;
-            if (hasPending) {
-                try {
-                    let pendingIds = [];
-                    if (Array.isArray(state.pending_ids)) {
-                        pendingIds = state.pending_ids.slice();
-                    } else if (state.pending) {
-                        pendingIds = [state.pending];
-                    }
-
-                    // 限制一次性转发量，避免用户恶意堆积导致执行超时
-                    if (pendingIds.length > CONFIG.PENDING_MAX_MESSAGES) {
-                        pendingIds = pendingIds.slice(pendingIds.length - CONFIG.PENDING_MAX_MESSAGES);
-                    }
-
-                    let forwardedCount = 0;
-                    for (const pendingId of pendingIds) {
-                        if (!pendingId) continue;
-                        const forwardedKey = `forwarded:${userId}:${pendingId}`;
-                        const alreadyForwarded = await env.TOPIC_MAP.get(forwardedKey);
-                        if (alreadyForwarded) {
-                            Logger.info('message_forward_duplicate_skipped', { userId, messageId: pendingId });
-                            continue;
-                        }
-
-                        const fakeMsg = {
-                            message_id: pendingId,
-                            chat: { id: userId, type: "private" },
-                            from: query.from,
-                        };
-
-                        await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
-                        await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: 3600 });
-                        forwardedCount++;
-                    }
-
-                    if (forwardedCount > 0) {
-                        await tgCall(env, "sendMessage", {
-                            chat_id: userId,
-                            text: `📩 刚才的 ${forwardedCount} 条消息已帮您送达。`
-                        });
-                    }
-                } catch (e) {
-                    Logger.error('pending_message_forward_failed', e, { userId });
-                    await tgCall(env, "sendMessage", {
-                        chat_id: userId,
-                        text: "⚠️ 自动发送失败，请重新发送您的消息。"
-                    });
-                }
-            }
-        } else {
-            Logger.info('verification_failed', {
-                userId,
-                verifyId,
-                selectedIndex,
-                correctIndex: state.answerIndex
-            });
-
-            await tgCall(env, "answerCallbackQuery", {
-                callback_query_id: query.id,
-                text: "❌ 答案错误",
-                show_alert: true
-            });
-        }
-    } catch (e) {
-        Logger.error('callback_query_error', e, {
-            userId: query.from?.id,
-            callbackData: query.data
-        });
-        await tgCall(env, "answerCallbackQuery", {
-            callback_query_id: query.id,
-            text: `⚠️ 系统错误，请重试`,
-            show_alert: true
-        });
+        return tell('请点击上方的「开始验证」。链接过期后请重新发送原消息。');
     }
+    if (!(await checkRateLimit(uid, env, 'verify', CONFIG.RATE_LIMIT_VERIFY, 300)).allowed) {
+        return tell('请求过于频繁，请 5 分钟后再试。');
+    }
+    const id = nonce();
+    const ttl = {expirationTtl:CONFIG.VERIFY_EXPIRE_SECONDS};
+    const state = {id, binding:nonce(), expires:Date.now()+ttl.expirationTtl*1000,
+        ids:pending ? [pending] : [], from:{id:uid, first_name:from.first_name, last_name:from.last_name, username:from.username}};
+    await kv.put(key, JSON.stringify(state), ttl);
+    await kv.put(`ts-link:${id}`, String(uid), ttl);
+    try {
+        const sent = await tgCall(env, 'sendMessage', {chat_id:uid,
+            text:'🛡 私聊验证\n请在 3 分钟内点击下方按钮，完成 Cloudflare 人机验证。通过后会自动转发暂存消息。请勿转发链接。',
+            reply_markup:{inline_keyboard:[[{text:'开始验证', url:`https://${VERIFY_HOST}/verify/${id}`}]]}});
+        if (!sent.ok) throw new Error('challenge delivery failed');
+    } catch (err) {
+        await kv.delete(`ts-link:${id}`);
+        await kv.delete(key);
+        throw err;
+    }
+}
+
+function verifyPage(text, status = 200, widget = '') {
+    return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>私聊验证</title>
+    <style>body{font:17px/1.6 system-ui;background:#f1f6fa;color:#17354c;margin:12vh auto;padding:12px;max-width:410px}main{background:white;border-radius:18px;padding:20px}h1{font-size:23px}button{background:#12689b;color:white;border:0;border-radius:10px;padding:14px;width:100%;font-size:16px;margin-top:12px}</style>
+    <main><h1>私聊验证</h1><p>${text}</p>${widget}</main></html>`, {status,headers:{
+        'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'private, no-store', 'Referrer-Policy':'no-referrer',
+        'X-Robots-Tag':'noindex, nofollow', 'Content-Security-Policy':"default-src 'none'; script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'unsafe-inline'; connect-src 'self' https://challenges.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"}});
+}
+
+async function verifyRoute(req, env, ctx) {
+    const url = new URL(req.url);
+    const id = /^\/verify\/([a-f0-9]{32})$/.exec(url.pathname)?.[1];
+    if (!id || url.origin !== `https://${VERIFY_HOST}`) return new Response('Not found',{status:404});
+    if (!configured(env)) return verifyPage('验证服务暂不可用。',503);
+    const kv = env.TOPIC_MAP;
+    const uid = Number(await kv.get(`ts-link:${id}`));
+    const key = `ts:${uid}`;
+    const expired = () => verifyPage('链接已失效或暂未就绪。请稍后刷新；若已过期，请返回 Telegram 重发原消息。',410);
+    const valid = state => state?.id === id && state.expires > Date.now() && state.from.id === uid;
+    const state = uid && await safeGetJSON(env,key);
+    if (!valid(state) || await kv.get(`banned:${uid}`)) return expired();
+    if (req.method === 'GET') return verifyPage('仅为你自己刚刚发起的私聊验证。请勿替他人验证。',200,
+        `<form method="post"><div class="cf-turnstile" data-size="flexible" data-sitekey="${env.TURNSTILE_SITE_KEY}" data-action="${VERIFY_ACTION}" data-cdata="${state.binding}"></div><button>完成验证</button></form><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>`);
+    if (req.method !== 'POST' || !req.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded') || Number(req.headers.get('content-length')) > 8192) return verifyPage('请求格式有误。',400);
+    const token = new URLSearchParams(await req.text()).get('cf-turnstile-response');
+    const failed = () => verifyPage('验证未通过，请返回上一页刷新后重试。',403);
+    if (!token || token.length > 2048) return failed();
+    let result;
+    try {
+        const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+            method:'POST', body:new URLSearchParams({secret:env.TURNSTILE_SECRET_KEY,response:token}), signal:AbortSignal.timeout(8000)});
+        if (!res.ok) throw new Error('siteverify unavailable');
+        result = await res.json();
+    } catch { return verifyPage('验证服务暂时不可用，请返回上一页刷新重试。',503); }
+    if (result?.success !== true || result.hostname !== VERIFY_HOST || result.action !== VERIFY_ACTION || result.cdata !== state.binding) return failed();
+    const latest = await safeGetJSON(env,key);
+    if (!valid(latest) || await kv.get(`banned:${uid}`) || await kv.get(`ts-used:${id}`)) return expired();
+    await kv.put(`ts-used:${id}`, '1', {expirationTtl:300});
+    await kv.put(`verified:${uid}`, 'turnstile:v1');
+    await Promise.all([key,`ts-link:${id}`,`force_verify:${uid}`,`needs_verify:${uid}`].map(k=>kv.delete(k)));
+    ctx.waitUntil(deliverVerified(latest,env,ctx));
+    return verifyPage('验证通过，可以关闭此页，返回 Telegram 继续聊天。');
+}
+
+async function deliverVerified(state,env,ctx) {
+    const uid = state.from.id, kv = env.TOPIC_MAP;
+    const tell = text => tgCall(env,'sendMessage',{chat_id:uid,text});
+    try {
+        if (await kv.get(`banned:${uid}`)) return;
+        await tell('✅ 验证通过，现在可以直接发消息了。');
+        for (const id of state.ids) {
+            const marker = `forwarded:${uid}:${id}`;
+            if (await kv.get(marker)) continue;
+            await forwardToTopic({message_id:id, chat:{id:uid,type:'private'}, from:state.from},uid,`user:${uid}`,env,ctx);
+            await kv.put(marker,'1',{expirationTtl:3600});
+        }
+    } catch { await tell('暂存消息可能未全部送达，请核对后重发。'); }
 }
 
 // ---------------- 辅助函数 ----------------

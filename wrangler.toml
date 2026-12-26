@@ -10,4 +10,4 @@ binding = "TOPIC_MAP"
 id = "326493737bec41758e0cc934c6fb0393"
 
 [secrets]
-required = ["BOT_TOKEN", "WEBHOOK_SECRET"]
+required = ["BOT_TOKEN", "WEBHOOK_SECRET", "TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]
