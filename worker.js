@@ -733,7 +733,7 @@ async function handleAdminReply(msg, env, ctx) {
       // 否则用户下条消息会因已有话题记录被自动放行，导致 /reset 失效。
       await env.TOPIC_MAP.delete(`verified:${userId}`);
       await env.TOPIC_MAP.put(`force_verify:${userId}`, "1");
-      await env.TOPIC_MAP.delete(`ts:${userId}`);
+      await env.TOPIC_MAP.delete(`ts:v2:${userId}`);
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证已重置**\n该用户下次发消息需重新完成人机验证。", parse_mode: "Markdown" });
       return;
   }
@@ -741,7 +741,7 @@ async function handleAdminReply(msg, env, ctx) {
   if (text === "/trust") {
       await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
       await env.TOPIC_MAP.delete(`force_verify:${userId}`);
-      await env.TOPIC_MAP.delete(`ts:${userId}`);
+      await env.TOPIC_MAP.delete(`ts:v2:${userId}`);
       await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🌟 **已设置永久信任**", parse_mode: "Markdown" });
       return;
@@ -779,7 +779,9 @@ async function handleAdminReply(msg, env, ctx) {
 }
 
 // Turnstile links are opaque, temporary capabilities. Never include a Telegram ID in the URL.
-const isVerified = value => value === 'trusted' || value === 'turnstile:v1';
+// Invalidate earlier passes and outstanding links without touching topics or manual trust.
+const PASS_VERSION = 'turnstile:v2';
+const isVerified = value => value === 'trusted' || value === PASS_VERSION;
 const VERIFY_HOST = 'tgbot.ruin.ccwu.cc';
 const VERIFY_ACTION = 'tg_private';
 const nonce = () => crypto.randomUUID().replaceAll('-', '');
@@ -791,7 +793,7 @@ async function sendVerificationChallenge(uid, env, pending, from = {id:uid}) {
     const kv = env.TOPIC_MAP;
     const tell = text => tgCall(env, 'sendMessage', {chat_id:uid, text});
     if (!configured(env)) return tell('验证服务暂不可用，请稍后重试。');
-    const key = `ts:${uid}`;
+    const key = `ts:v2:${uid}`;
     const active = await safeGetJSON(env, key);
     if (active?.expires > Date.now()) {
         if (pending && !active.ids.includes(pending)) {
@@ -809,25 +811,70 @@ async function sendVerificationChallenge(uid, env, pending, from = {id:uid}) {
     const state = {id, binding:nonce(), expires:Date.now()+ttl.expirationTtl*1000,
         ids:pending ? [pending] : [], from:{id:uid, first_name:from.first_name, last_name:from.last_name, username:from.username}};
     await kv.put(key, JSON.stringify(state), ttl);
-    await kv.put(`ts-link:${id}`, String(uid), ttl);
+    await kv.put(`ts-link:v2:${id}`, String(uid), ttl);
     try {
         const sent = await tgCall(env, 'sendMessage', {chat_id:uid,
             text:'🛡 私聊验证\n请在 3 分钟内点击下方按钮，完成 Cloudflare 人机验证。通过后会自动转发暂存消息。请勿转发链接。',
-            reply_markup:{inline_keyboard:[[{text:'开始验证', url:`https://${VERIFY_HOST}/verify/${id}`}]]}});
+            reply_markup:{inline_keyboard:[[{text:'开始验证', web_app:{url:`https://${VERIFY_HOST}/verify/${id}`}}]]}});
         if (!sent.ok) throw new Error('challenge delivery failed');
     } catch (err) {
-        await kv.delete(`ts-link:${id}`);
+        await kv.delete(`ts-link:v2:${id}`);
         await kv.delete(key);
         throw err;
     }
 }
 
+// Keep the Mini App alive during submission; never close on a widget callback alone.
+function verificationClient() {
+    const form = document.querySelector('form');
+    const button = form.querySelector('button');
+    const note = document.querySelector('p');
+    const app = window.Telegram?.WebApp;
+    const close = () => { if (app?.platform && app.platform !== 'unknown') app.close(); };
+    form.onsubmit = async event => {
+        event.preventDefault();
+        if (button.disabled) return;
+        const body = new URLSearchParams(new FormData(form));
+        if (!body.get('cf-turnstile-response')) {
+            note.textContent = '请先完成下方的人机验证。';
+            return;
+        }
+        button.disabled = true;
+        button.textContent = '正在确认…';
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 16000);
+        try {
+            const res = await fetch(location.pathname, {method:'POST', body, signal:controller.signal,
+                headers:{Accept:'application/json'}});
+            if (!res.ok || (await res.json()).verified !== true) {
+                note.textContent = res.status === 410 ? '链接已使用或过期，请返回聊天查看结果。' : '未通过验证，请刷新重试。';
+                window.turnstile?.reset();
+                return;
+            }
+        } catch {
+            note.textContent = '未收到确认，请先返回聊天查看结果。若未通过，请刷新重试。';
+            window.turnstile?.reset();
+            return;
+        } finally {
+            clearTimeout(timer);
+            button.disabled = false;
+            button.textContent = '完成验证';
+        }
+        note.textContent = '✅ 验证通过。如未自动关闭，请点左上角 × 返回聊天。';
+        form.hidden = true;
+        close();
+    };
+    app?.ready();
+}
+
 function verifyPage(text, status = 200, widget = '') {
-    return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>私聊验证</title>
+    const n = nonce();
+    const scripts = widget ? `<script src="https://telegram.org/js/telegram-web-app.js?65" defer></script><script nonce="${n}">document.addEventListener('DOMContentLoaded', ${verificationClient.toString()});</script>` : '';
+    return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>私聊验证</title>${scripts}
     <style>body{font:17px/1.6 system-ui;background:#f1f6fa;color:#17354c;margin:12vh auto;padding:12px;max-width:410px}main{background:white;border-radius:18px;padding:20px}h1{font-size:23px}button{background:#12689b;color:white;border:0;border-radius:10px;padding:14px;width:100%;font-size:16px;margin-top:12px}</style>
     <main><h1>私聊验证</h1><p>${text}</p>${widget}</main></html>`, {status,headers:{
         'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'private, no-store', 'Referrer-Policy':'no-referrer',
-        'X-Robots-Tag':'noindex, nofollow', 'Content-Security-Policy':"default-src 'none'; script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'unsafe-inline'; connect-src 'self' https://challenges.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"}});
+        'X-Robots-Tag':'noindex, nofollow', 'Content-Security-Policy':`default-src 'none'; script-src 'nonce-${n}' https://telegram.org/js/telegram-web-app.js https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'unsafe-inline'; connect-src 'self' https://challenges.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`}});
 }
 
 async function verifyRoute(req, env, ctx) {
@@ -836,8 +883,8 @@ async function verifyRoute(req, env, ctx) {
     if (!id || url.origin !== `https://${VERIFY_HOST}`) return new Response('Not found',{status:404});
     if (!configured(env)) return verifyPage('验证服务暂不可用。',503);
     const kv = env.TOPIC_MAP;
-    const uid = Number(await kv.get(`ts-link:${id}`));
-    const key = `ts:${uid}`;
+    const uid = Number(await kv.get(`ts-link:v2:${id}`));
+    const key = `ts:v2:${uid}`;
     const expired = () => verifyPage('链接已失效或暂未就绪。请稍后刷新；若已过期，请返回 Telegram 重发原消息。',410);
     const valid = state => state?.id === id && state.expires > Date.now() && state.from.id === uid;
     const state = uid && await safeGetJSON(env,key);
@@ -859,9 +906,12 @@ async function verifyRoute(req, env, ctx) {
     const latest = await safeGetJSON(env,key);
     if (!valid(latest) || await kv.get(`banned:${uid}`) || await kv.get(`ts-used:${id}`)) return expired();
     await kv.put(`ts-used:${id}`, '1', {expirationTtl:300});
-    await kv.put(`verified:${uid}`, 'turnstile:v1');
-    await Promise.all([key,`ts-link:${id}`,`force_verify:${uid}`,`needs_verify:${uid}`].map(k=>kv.delete(k)));
+    await kv.put(`verified:${uid}`, PASS_VERSION);
+    await Promise.all([key,`ts-link:v2:${id}`,`force_verify:${uid}`,`needs_verify:${uid}`].map(k=>kv.delete(k)));
     ctx.waitUntil(deliverVerified(latest,env,ctx));
+    if (req.headers.get('Accept') === 'application/json') {
+        return Response.json({verified:true}, {headers:{'Cache-Control':'no-store'}});
+    }
     return verifyPage('验证通过，可以关闭此页，返回 Telegram 继续聊天。');
 }
 
